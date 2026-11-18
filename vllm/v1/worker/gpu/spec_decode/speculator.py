@@ -177,7 +177,10 @@ class DraftModelSpeculator(BaseSpeculator):
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
 
         self.draft_logits: torch.Tensor | None = None
-        if self.speculative_config.draft_sample_method == "probabilistic":
+        if (
+            self.speculative_config.draft_sample_method == "probabilistic"
+            and not self.speculative_config.prefill_context_kv_only
+        ):
             # Pre-temperature logits, cached from the previous decode step.
             dtype, fill = self.draft_logits_spec(vllm_config)
             self.draft_logits = torch.full(
@@ -213,6 +216,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
         pass
+
+    def free_unused_weights(self, target_model: nn.Module) -> None:
+        """Free the draft weights this instance never reads. The model runner
+        calls this after `load_model` (and its overrides) and EPLB setup."""
+        return
 
     def load_model(self, target_model: nn.Module) -> None:
         target_attn_layer_names = set(
@@ -291,6 +299,11 @@ class DraftModelSpeculator(BaseSpeculator):
             self.attn_vllm_config,
             self.device,
             active_layer_names=self.draft_attn_layer_names,
+            no_attn_metadata_layer_names=(
+                self.draft_attn_layer_names
+                if self.speculative_config.prefill_context_kv_only
+                else ()
+            ),
         )
         self.block_tables = block_tables
         # The target model runner's buffers and attention groups. Draft

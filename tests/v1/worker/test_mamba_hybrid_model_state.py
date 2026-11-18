@@ -340,7 +340,7 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
     num_sampled = torch.tensor([3, 1], dtype=torch.int32)
     idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
     num_accepted_tokens = torch.ones(2, dtype=torch.int32)
-    group = SimpleNamespace(layer_names=["layer"])
+    group = SimpleNamespace(layer_names=["layer"], metadata_builders=[object()])
 
     state.record_step({"layer": metadata}, [[group]], for_capture=False)
     state.commit_step(
@@ -379,7 +379,7 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias() -
     )
     num_sampled = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
     idx_mapping = torch.tensor([3, 1], dtype=torch.int32, device="cuda")
-    group = SimpleNamespace(layer_names=["layer"])
+    group = SimpleNamespace(layer_names=["layer"], metadata_builders=[object()])
 
     state.recoverssm.record_step({"layer": metadata}, [[group]], for_capture=False)
 

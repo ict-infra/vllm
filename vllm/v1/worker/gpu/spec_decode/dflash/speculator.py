@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
 
@@ -50,6 +50,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             ),
         )
         super().__init__(vllm_config, device)
+
+        # See SpeculativeConfig.prefill_context_kv_only.
+        self.context_kv_only = speculative_config.prefill_context_kv_only
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
@@ -124,7 +127,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         return config
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+        wants_full = (
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and not self.context_kv_only
+        )
         supports_full = (
             self.attn_cg_support.min_cg_support.value
             >= AttentionCGSupport.UNIFORM_BATCH.value
@@ -179,6 +185,47 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> nn.Module:
         return load_dflash_model(target_model, self.vllm_config)
 
+    def free_unused_weights(self, target_model: nn.Module) -> None:
+        """With context_kv_only, keep only the weights of the modules that store
+        the context K/V and those shared with the target. A draft model without
+        `context_kv_modules` keeps all of its weights."""
+        if not self.context_kv_only or not hasattr(self.model, "context_kv_modules"):
+            return
+        keep_modules = {
+            sub for root in self.model.context_kv_modules() for sub in root.modules()
+        }
+        keep_modules.update(target_model.modules())
+        keep = {id(p) for m in keep_modules for p in m.parameters(recurse=False)}
+        freed_bytes = 0
+        for param in self.model.parameters():
+            if id(param) not in keep:
+                freed_bytes += param.nbytes
+                param.data = param.data.new_empty(0)
+        for mod in self.model.modules():
+            if mod in keep_modules:
+                continue
+            if getattr(mod, "_xcpu_bf16_linear", None) is not None:
+                out_dim = getattr(
+                    mod, "output_size_per_partition", getattr(mod, "output_size", 0)
+                )
+                in_dim = getattr(
+                    mod, "input_size_per_partition", getattr(mod, "input_size", 0)
+                )
+                freed_bytes += out_dim * in_dim * 2
+                mod._xcpu_bf16_linear = None
+                if hasattr(mod, "cpu_linear"):
+                    delattr(mod, "cpu_linear")
+            raw = getattr(mod, "_xcpu_raw_weight", None)
+            if isinstance(raw, torch.Tensor):
+                freed_bytes += raw.nbytes
+                mod._xcpu_raw_weight = None
+        logger.info(
+            "%s drafter only stores its context K/V (prefill_context_kv_only); "
+            "freed %.2f GiB of its weights.",
+            self._speculator_name,
+            freed_bytes / (1 << 30),
+        )
+
     def set_attn(
         self,
         model_state: ModelState,
@@ -199,7 +246,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         # and `_get_sliding_window_configs` leaves it on or off depending on
         # whether the target also runs FlashAttention. Decide it here instead.
         for groups in self.attn_groups:
-            for group in groups:
+            for group in groups_with_metadata_builders(groups):
                 builder = group.get_metadata_builder()
                 if getattr(
                     builder, "aot_schedule", False
@@ -379,6 +426,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
+        if self.context_kv_only:
+            num_speculative_tokens = 0
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * self.num_query_per_req
@@ -405,6 +454,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.hidden_states[:num_target_tokens],
                 self.context_positions[:num_target_tokens],
             )
+            if num_speculative_tokens == 0:
+                return self.draft_tokens[:num_reqs]
             # DFlash processes all speculative tokens in one forward pass,
             # so the real token count is num_query_tokens.
             self._prepare_eplb_forward(num_query_tokens)
@@ -426,6 +477,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
+        eff_num_spec_steps = (
+            0 if num_speculative_tokens == 0 else self.num_speculative_steps
+        )
+        eff_num_query_per_req = (
+            (0 if self.sample_from_anchor else 1)
+            if num_speculative_tokens == 0
+            else self.num_query_per_req
+        )
         # Support multiple draft KV cache groups by preparing inputs once for each
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
             prepare_dflash_inputs(
@@ -451,13 +510,19 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.dcp_size,
                 self.block_tables.cp_interleave,
                 self.parallel_drafting_token_id,
-                self.num_query_per_req,
-                self.num_speculative_steps,
+                eff_num_query_per_req,
+                eff_num_spec_steps,
                 self.max_num_reqs,
                 self.max_num_tokens,
                 self.max_model_len,
                 self.sample_from_anchor,
             )
+
+        if num_speculative_tokens == 0:
+            # No drafts are needed: store the context K/V to keep the drafter in
+            # sync, and skip the query pass.
+            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
             self._build_uniform_batch_dp_sync(dp_sync, num_reqs, self.num_query_per_req)
