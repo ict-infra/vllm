@@ -887,9 +887,57 @@ class SlidingWindowSpec(AttentionSpec):
     def is_uniform_with_collection(
         self, kv_cache_specs: dict[str, KVCacheSpec]
     ) -> bool:
+        base_spec = KVCacheSpecRegistry.get_uniform_type_base_spec(self)
         return all(
             isinstance(spec, SlidingWindowSpec)
             and spec.sliding_window == self.sliding_window
+            and KVCacheSpecRegistry.get_uniform_type_base_spec(spec) is base_spec
+            for spec in kv_cache_specs.values()
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DFlashSlidingWindowSpec(SlidingWindowSpec):
+    """Sliding-window spec for DFlash/DSpark drafters that back only the tail."""
+
+    num_speculative_tokens: int = 0
+    max_in_flight_steps: int = 1
+    num_lookahead_tokens: int = 0
+
+    @property
+    def tail_tokens(self) -> int:
+        """Tokens below `T` a draft step can still read: the window, plus
+        the drafts each in-flight step counts in `T` and may reject."""
+        return (
+            self.sliding_window + self.num_speculative_tokens * self.max_in_flight_steps
+        )
+
+    def max_admission_blocks_per_request(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
+        window_blocks = super().max_admission_blocks_per_request(
+            max_in_flight_tokens + self.num_lookahead_tokens, max_model_len
+        )
+        tail_blocks = (
+            cdiv(
+                self.tail_tokens
+                + self.extra_retained_tokens
+                + self.num_lookahead_tokens,
+                self.block_size,
+            )
+            + 1
+        )
+        return min(window_blocks, (self.max_in_flight_steps + 1) * tail_blocks)
+
+    def is_uniform_with_collection(
+        self, kv_cache_specs: dict[str, KVCacheSpec]
+    ) -> bool:
+        return all(
+            isinstance(spec, DFlashSlidingWindowSpec)
+            and spec.sliding_window == self.sliding_window
+            and spec.num_speculative_tokens == self.num_speculative_tokens
+            and spec.max_in_flight_steps == self.max_in_flight_steps
+            and spec.num_lookahead_tokens == self.num_lookahead_tokens
             for spec in kv_cache_specs.values()
         )
 

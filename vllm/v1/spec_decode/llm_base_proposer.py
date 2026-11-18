@@ -1337,6 +1337,8 @@ class SpecDecodeBaseProposer:
             for name in (set(all_attn_layers.keys()) - target_attn_layer_names)
             if all_attn_layers[name].get_kv_cache_spec(self.vllm_config) is not None
         }
+        for name in self._draft_attn_layer_names:
+            all_attn_layers[name].is_draft_layer = True
 
         # Even if the target model is multimodal, we can also use
         # text-only draft models

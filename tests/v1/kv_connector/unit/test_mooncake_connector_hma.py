@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRegion,
 )
 from vllm.v1.kv_cache_interface import (
+    DFlashSlidingWindowSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -543,3 +544,124 @@ def test_worker_failed_recv_reports_block_ids_without_hma():
     results = worker.get_transfer_results()
     assert results.failed_recving == set()
     assert results.finished_recving == {"d-req-1"}
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
+    ".mooncake_connector.TransferEngine",
+    FakeMooncakeWrapper,
+)
+@pytest.mark.parametrize(
+    ("local_swa", "remote_swa", "expect_err", "expected_src_blocks"),
+    [
+        # Producer leading null trimmed by [-n_remote:] -> [21, 22] -> [41, 42]
+        ([0, 21, 22], [41, 42], False, [21, 22]),
+        # Consumer leading null skipped cleanly -> [21, 22] -> [41, 42]
+        ([0, 21, 22], [0, 41, 42], False, [21, 22]),
+        # Producer null aligned with real consumer block -> flagged error
+        ([0, 22], [41, 42], True, []),
+    ],
+)
+def test_build_transfer_params_swa_null_block_handling(
+    monkeypatch, local_swa, remote_swa, expect_err, expected_src_blocks
+):
+    """_build_transfer_params skips consumer nulls and errors on producer nulls
+    for SlidingWindowSpec / DFlashSlidingWindowSpec groups."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    block_size = vllm_config.cache_config.block_size
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float16,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["draft.0"],
+                DFlashSlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float16,
+                    sliding_window=64,
+                    num_speculative_tokens=2,
+                ),
+            ),
+        ],
+    )
+
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        connector = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+        )
+        worker = connector.connector_worker
+
+        block_len = 4096
+        transfer_id = "xfer-swa-null"
+        send_meta = SendBlockMeta(
+            p_req_id="p-req",
+            transfer_id=transfer_id,
+            local_block_ids=[[10, 11], local_swa],
+            ready=asyncio.Event(),
+        )
+        xfer_meta = MooncakeXferMetadata(
+            remote_hostname="consumer-host",
+            remote_port=54321,
+            remote_tp_size=1,
+            remote_tp_rank=0,
+            req_blocks={"d-req": (transfer_id, [[30, 31], remote_swa])},
+            kv_caches_base_addr=[0x2000],
+            block_lens=[block_len],
+            kv_block_lens=[block_len],
+        )
+        local_regions = [
+            TransferRegion(
+                layer_name="draft.0",
+                layer_index=0,
+                base_addr=0x1000,
+                block_len=block_len,
+                kv_block_len=block_len,
+                group_index=1,
+            )
+        ]
+        remote_regions = [
+            TransferRegion(
+                layer_name="draft.0",
+                layer_index=0,
+                base_addr=0x2000,
+                block_len=block_len,
+                kv_block_len=block_len,
+                group_index=1,
+            )
+        ]
+
+        src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = asyncio.run(
+            worker._build_transfer_params(
+                [("d-req", send_meta)], xfer_meta, local_regions, remote_regions
+            )
+        )
+
+        if expect_err:
+            assert err_reqs == ["d-req"]
+            assert err_msg is not None
+            assert src_ptrs == []
+        else:
+            assert err_reqs == []
+            assert err_msg is None
+            expected_ptrs = [0x1000 + b * block_len for b in expected_src_blocks]
+            # Contiguous blocks are coalesced into one transfer at first ptr.
+            assert src_ptrs == [expected_ptrs[0]]
+            assert lengths == [len(expected_src_blocks) * block_len]
+            assert dst_ptrs == [0x2000 + 41 * block_len]
+
+        worker.shutdown()

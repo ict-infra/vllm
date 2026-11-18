@@ -1804,6 +1804,32 @@ class MooncakeConnectorWorker:
                 elif n_local > n_remote:
                     # Partial prefix cache hit: just read uncomputed blocks.
                     local_group = local_group[-n_remote:] if n_remote > 0 else []
+
+                if isinstance(
+                    group_specs[group_index].kv_cache_spec, SlidingWindowSpec
+                ):
+                    filtered_local: list[int] = []
+                    filtered_remote: list[int] = []
+                    for lb, rb in zip(local_group, remote_group):
+                        if rb == NULL_BLOCK_ID:
+                            continue
+                        if lb == NULL_BLOCK_ID:
+                            logger.error(
+                                "req %s: producer has NULL_BLOCK_ID where consumer "
+                                "expects block %d in SWA group %d",
+                                d_req_id,
+                                rb,
+                                group_index,
+                            )
+                            has_block_error = True
+                            break
+                        filtered_local.append(lb)
+                        filtered_remote.append(rb)
+                    if has_block_error:
+                        break
+                    local_group = filtered_local
+                    remote_group = filtered_remote
+
                 local_block_ids_by_group.append(local_group)
                 remote_block_ids_by_group.append(remote_group)
 

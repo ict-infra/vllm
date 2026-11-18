@@ -57,6 +57,10 @@ from vllm.v1.core.kv_cache_utils import (
     tensor_data,
     to_event_extra_keys,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
 from vllm.v1.hisparse.layout import (
     create_hisparse_layout,
     get_hisparse_kv_cache_groups,
@@ -65,6 +69,7 @@ from vllm.v1.hisparse.layout import (
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     CircularBufferSpec,
+    DFlashSlidingWindowSpec,
     FullAttentionSpec,
     HiddenStateCacheSpec,
     HiSparseHotSpec,
@@ -89,6 +94,7 @@ from vllm.v1.kv_cache_interface import (
     iter_layer_specs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.metrics.stats import CachingMetrics, PrefixCacheStats
 from vllm.v1.request import Request
 
@@ -4912,3 +4918,95 @@ def test_kv_cache_groups_tp_replicas(specs, tp_size, dcp_size, expected):
     """Replicas are the gcd of each layer's tp_size // max_tp_shards."""
     groups = [KVCacheGroupSpec([f"l.{i}"], spec) for i, spec in enumerate(specs)]
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_lookahead_tokens"),
+    [("dflash", 4), ("dspark", 3), ("eagle", None)],
+)
+def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
+    method, expected_lookahead_tokens
+):
+    """Only a DFlash-family drafter's own sliding-window layers get the
+    tail-only spec and manager."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.speculative_config = SimpleNamespace(
+        method=method,
+        num_speculative_tokens=3,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(sample_from_anchor=True), architectures=[]
+        ),
+        use_eagle=lambda: True,
+        use_eagle_block_drop=lambda: method == "eagle",
+        use_dflash=lambda: method == "dflash",
+        use_dspark=lambda: method == "dspark",
+        uses_draft_model=lambda: True,
+        use_multi_module_mtp=lambda: False,
+        parallel_drafting=False,
+        prefill_context_kv_only=False,
+    )
+    with set_current_vllm_config(config):
+        target = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=64,
+            prefix="layers.1",
+            attn_backend=CPUAttentionBackend,
+        )
+        draft = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=64,
+            prefix="draft.0",
+            attn_backend=CPUAttentionBackend,
+        )
+        draft.is_draft_layer = True
+        target_spec = target.get_kv_cache_spec(config)
+        draft_spec = draft.get_kv_cache_spec(config)
+    assert target_spec is not None and draft_spec is not None
+    layers = {
+        "layers.0": new_kv_cache_spec(),
+        "layers.1": target_spec,
+        "draft.0": draft_spec,
+    }
+    configs = get_kv_cache_configs(config, [layers], [2**30])
+    sched_cfg = generate_scheduler_kv_cache_config(configs)
+    spec_by_layer = {
+        name: group.kv_cache_spec
+        for group in sched_cfg.kv_cache_groups
+        for name in group.layer_names
+    }
+    groups_by_layer = {
+        name: group for group in sched_cfg.kv_cache_groups for name in group.layer_names
+    }
+
+    assert (
+        KVCacheSpecRegistry.get_manager_class(spec_by_layer["layers.1"])
+        is SlidingWindowManager
+    )
+    if expected_lookahead_tokens is None:
+        assert (
+            KVCacheSpecRegistry.get_manager_class(spec_by_layer["draft.0"])
+            is SlidingWindowManager
+        )
+        return
+
+    assert groups_by_layer["draft.0"] is not groups_by_layer["layers.1"]
+    draft_group_spec = spec_by_layer["draft.0"]
+    assert isinstance(draft_group_spec, DFlashSlidingWindowSpec)
+    assert (
+        KVCacheSpecRegistry.get_manager_class(draft_group_spec)
+        is DFlashSlidingWindowManager
+    )
+    assert draft_group_spec.num_speculative_tokens == 3
+    assert draft_group_spec.max_in_flight_steps == config.max_concurrent_batches
+    assert draft_group_spec.num_lookahead_tokens == expected_lookahead_tokens
