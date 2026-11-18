@@ -45,6 +45,8 @@ CacheDType = Literal[
     "fp8_e5m2",
     "fp8_inc",
     "fp8_ds_mla",
+    "int8",
+    "int8_ds_mla",
     "nvfp4_ds_mla",
     "turboquant_k8v4",
     "turboquant_4bit_nc",
