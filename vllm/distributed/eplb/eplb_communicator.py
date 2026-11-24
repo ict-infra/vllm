@@ -6,7 +6,7 @@ import contextlib
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 
 import numpy as np
@@ -815,4 +815,19 @@ def create_eplb_communicator(
         return TorchDistNcclEplbCommunicator(ep_group=torch_group)
     elif backend == "pynccl":
         return _create_pynccl()
+    elif backend in _OOT_EPLB_COMMUNICATOR_FACTORIES:
+        return _OOT_EPLB_COMMUNICATOR_FACTORIES[backend](group_coordinator)
     raise ValueError(f"Unknown EPLB communicator backend: {backend}")
+
+
+_OOT_EPLB_COMMUNICATOR_FACTORIES: dict[
+    str, Callable[[GroupCoordinator], EplbCommunicator]
+] = {}
+
+
+def register_eplb_communicator_factory(
+    backend: str,
+    factory: Callable[[GroupCoordinator], EplbCommunicator],
+) -> None:
+    """Register an out-of-tree EPLB communicator backend factory."""
+    _OOT_EPLB_COMMUNICATOR_FACTORIES[backend] = factory

@@ -1411,6 +1411,11 @@ class Platform:
                         "Unknown vLLM environment variable detected: %s", env
                     )
 
+    @classmethod
+    def get_default_eplb_communicator(cls) -> str | None:
+        """Return platform-preferred EPLB communicator backend, or None."""
+        return None
+
 
 class UnspecifiedPlatform(Platform):
     _enum = PlatformEnum.UNSPECIFIED

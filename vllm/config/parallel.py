@@ -39,9 +39,11 @@ DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
-EPLBCommunicatorBackend = Literal[
-    "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl"
+BuiltinEPLBCommunicatorBackend = Literal[
+    "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "mpi"
 ]
+# Preserve built-in CLI choices while accepting OOT backends.
+EPLBCommunicatorBackend = BuiltinEPLBCommunicatorBackend | str
 BuiltinAll2AllBackend = Literal[
     "naive",
     "pplx",
@@ -559,7 +561,11 @@ class ParallelConfig:
             )
 
         if self.enable_eplb:
-            if not current_platform.is_cuda_alike() and not current_platform.is_xpu():
+            if (
+                not current_platform.is_cuda_alike()
+                and not current_platform.is_xpu()
+                and current_platform.get_default_eplb_communicator() is None
+            ):
                 raise ValueError(
                     "Expert parallelism load balancing is only supported on "
                     "CUDA devices or ROCm devices or XPU devices now."
@@ -1098,7 +1104,11 @@ class ParallelConfig:
             # See https://github.com/pytorch/pytorch/issues/174288
             from vllm.distributed.nixl_utils import is_nixl_available
 
-            if current_platform.is_xpu():
+            if (
+                platform_comm := current_platform.get_default_eplb_communicator()
+            ) is not None:
+                self.eplb_config.communicator = platform_comm
+            elif current_platform.is_xpu():
                 # On XPU, use the device-native XCCL P2P backend.
                 self.eplb_config.communicator = "torch_xccl"
             elif is_nixl_available():
