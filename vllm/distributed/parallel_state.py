@@ -1146,8 +1146,15 @@ class GroupCoordinator:
             self._pending_isends = pending = deque()
         while pending:
             handles, _ = pending[0]
+            if not handles:
+                pending.popleft()
+                continue
             tensor_handles = handles[1:]
             if not tensor_handles:
+                if getattr(handles[0], "reliable_is_completed", False):
+                    if not handles[0].is_completed():
+                        break
+                    handles[0].wait()
                 pending.popleft()
                 continue
             if not all(h.is_completed() for h in tensor_handles):
@@ -1180,6 +1187,22 @@ class GroupCoordinator:
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
+
+        if self.device_communicator is not None and getattr(
+            self.device_communicator, "supports_custom_tensor_dict", False
+        ):
+            self._reap_completed_isends()
+            custom_handles = self.device_communicator.isend_tensor_dict(
+                tensor_dict,
+                dst=dst,
+                all_gather_group=all_gather_group,
+                all_gather_tensors=all_gather_tensors,
+            )
+            custom_pending = getattr(self, "_pending_isends", None)
+            if custom_pending is None:
+                self._pending_isends = custom_pending = deque()
+            custom_pending.append((custom_handles, []))
+            return custom_handles  # type: ignore[return-value]
 
         if self.use_cpu_custom_send_recv:
             if self.device_communicator is None:
@@ -1296,6 +1319,15 @@ class GroupCoordinator:
             src = (self.rank_in_group - 1) % self.world_size
         assert src < self.world_size, f"Invalid src rank ({src})"
 
+        if self.device_communicator is not None and getattr(
+            self.device_communicator, "supports_custom_tensor_dict", False
+        ):
+            return self.device_communicator.irecv_tensor_dict(  # type: ignore[return-value]
+                src=src,
+                all_gather_group=all_gather_group,
+                all_gather_tensors=all_gather_tensors,
+            )
+
         if self.use_cpu_custom_send_recv:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
@@ -1395,7 +1427,17 @@ class GroupCoordinator:
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.
         if self.device_communicator is not None:
+            if getattr(self.device_communicator, "supports_custom_tensor_dict", False):
+                pending = getattr(self, "_pending_isends", None)
+                if pending:
+                    while pending:
+                        handles, _ = pending.popleft()
+                        for h in handles:
+                            h.wait()
             self.device_communicator.destroy()
+        pending = getattr(self, "_pending_isends", None)
+        if pending is not None:
+            pending.clear()
         if hasattr(self, "device_group"):
             torch.distributed.destroy_process_group(self.device_group)
             del self.device_group

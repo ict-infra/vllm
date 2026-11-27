@@ -67,6 +67,7 @@ class PPHandler:
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
+        self.last_rank_in_group = get_pp_group().world_size - 1
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
@@ -90,11 +91,28 @@ class PPHandler:
         # between PP decodes.
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
 
+        pp_dev_comm = get_pp_group().device_communicator
+        self._custom_pp_comm = (
+            pp_dev_comm
+            if getattr(pp_dev_comm, "supports_custom_pp_broadcast", False)
+            else None
+        )
         # Dedicated subgroup for the sampled-token broadcast.
-        self.broadcast_group = get_pp_group().make_sibling_device_group(
-            group_desc="pp_broadcast"
+        self.broadcast_group = (
+            None
+            if self._custom_pp_comm is not None
+            else get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
         )
         self.aux_hidden_state_relay_keys: tuple[str, ...] = ()
+
+    def _pp_broadcast(self, tensor: torch.Tensor) -> None:
+        if self._custom_pp_comm is not None:
+            self._custom_pp_comm.pp_broadcast(tensor, src=self.last_rank_in_group)
+        else:
+            assert self.broadcast_group is not None
+            torch.distributed.broadcast(
+                tensor, src=self.last_rank, group=self.broadcast_group
+            )
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -182,9 +200,7 @@ class PPHandler:
             # Must record the idx_mapping tensor since it was allocated
             # on the main stream.
             input_batch.idx_mapping.record_stream(self.broadcast_stream)
-            torch.distributed.broadcast(
-                send, src=self.last_rank, group=self.broadcast_group
-            )
+            self._pp_broadcast(send)
 
     def receive(self, input_batch: InputBatch) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*
@@ -206,12 +222,8 @@ class PPHandler:
                 num_reqs, self.max_sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
-                sampled_tokens, src=self.last_rank, group=self.broadcast_group
-            )
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
+            self._pp_broadcast(sampled_tokens)
+            self._pp_broadcast(combined)
             draft_tokens = None
             if self.num_speculative_steps > 0:
                 draft_tokens = torch.empty(
@@ -220,9 +232,7 @@ class PPHandler:
                     dtype=torch.int64,
                     device=self.device,
                 )
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
+                self._pp_broadcast(draft_tokens)
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -267,14 +277,8 @@ class PPHandler:
                 sampled_token_ids,
                 (0, self.max_sample_len - sampled_token_ids.shape[-1]),
             )
-            torch.distributed.broadcast(
-                send_tokens.contiguous(),
-                src=self.last_rank,
-                group=self.broadcast_group,
-            )
-            combined = torch.stack((num_sampled, num_rejected), dim=0)
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
+            self._pp_broadcast(send_tokens.contiguous())
+            combined = torch.stack((num_sampled, num_rejected), dim=0).contiguous()
+            self._pp_broadcast(combined)
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)

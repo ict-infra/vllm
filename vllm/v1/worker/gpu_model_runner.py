@@ -4784,9 +4784,16 @@ class GPUModelRunner(
         # Skip for chunked prefill: sampled tokens are dummy
         # and will be discarded, no need to broadcast.
         if not self._is_all_reqs_chunked_prefill():
-            torch.distributed.broadcast(
-                sampled_token_ids, src=pp.rank, group=pp.device_group
-            )
+            pp_comm = pp.device_communicator
+            if getattr(pp_comm, "supports_custom_pp_broadcast", False):
+                assert pp_comm is not None
+                pp_comm.pp_broadcast(
+                    sampled_token_ids.contiguous(), src=pp.world_size - 1
+                )
+            else:
+                torch.distributed.broadcast(
+                    sampled_token_ids, src=pp.rank, group=pp.device_group
+                )
 
     def _pp_receive_prev_sampled_token_ids_to_input_batch(self) -> None:
         """Receive sampled token ids broadcast from last PP stage"""
@@ -4797,9 +4804,15 @@ class GPUModelRunner(
         recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
         # skip for chunked prefill.
         if not self._is_all_reqs_chunked_prefill():
-            self._pp_recv_work = torch.distributed.broadcast(
-                recv, src=pp.last_rank, group=pp.device_group, async_op=True
-            )
+            pp_comm = pp.device_communicator
+            if getattr(pp_comm, "supports_custom_pp_broadcast", False):
+                assert pp_comm is not None
+                pp_comm.pp_broadcast(recv, src=pp.world_size - 1)
+                self._pp_recv_work = None
+            else:
+                self._pp_recv_work = torch.distributed.broadcast(
+                    recv, src=pp.last_rank, group=pp.device_group, async_op=True
+                )
         self.input_batch.prev_sampled_token_ids = recv
 
         # construct `prev_req_id_to_index` here so `_prepare_input_ids`

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 from weakref import WeakValueDictionary
 
 import torch
@@ -195,6 +196,9 @@ class DeviceCommunicatorBase:
     If the device has PyTorch integration (PyTorch can recognize its
     communication backend), the `device_group` will also be given.
     """
+
+    supports_custom_tensor_dict: bool = False
+    supports_custom_pp_broadcast: bool = False
 
     def __init__(
         self,
@@ -407,6 +411,29 @@ class DeviceCommunicatorBase:
             return tensor
         torch.distributed.broadcast(tensor, self.ranks[src], self.device_group)
         return tensor
+
+    def isend_tensor_dict(
+        self,
+        tensor_dict: dict[str, Any],
+        dst: int | None = None,
+        all_gather_group: Any | None = None,
+        all_gather_tensors: dict[str, bool] | None = None,
+    ) -> list[Any]:
+        """Optional custom async tensor-dict send."""
+        raise NotImplementedError
+
+    def irecv_tensor_dict(
+        self,
+        src: int | None = None,
+        all_gather_group: Any | None = None,
+        all_gather_tensors: dict[str, bool] | None = None,
+    ) -> tuple[dict[str, Any] | None, list[Any], list[Callable[[], None]]]:
+        """Optional custom async tensor-dict recv."""
+        raise NotImplementedError
+
+    def pp_broadcast(self, tensor: torch.Tensor, src: int = 0) -> None:
+        """Optional custom PP sampled-token broadcast."""
+        raise NotImplementedError
 
     def destroy(self):
         pass
