@@ -58,6 +58,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from ..common import qsa_eager
 from ..common.qsa_cache import QSAForwardMetadata
 from . import model
 from .indexer_qsa import QSAIndexer
@@ -248,7 +249,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             sinks,
         )
         self.kv_cache_dtype = real_kv_cache_dtype
-        if not is_flash_attn_varlen_func_available():
+        self.use_eager_qsa = current_platform.device_name in ("cpu", "mcpu")
+        if not self.use_eager_qsa and not is_flash_attn_varlen_func_available():
             raise NotImplementedError("Qwen4Exp QSA requires FlashAttention")
         if self.dcp_world_size != 1:
             raise NotImplementedError(
@@ -259,6 +261,21 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
             )
         self.supports_quant_query_input = False
+
+    def do_kv_cache_update(
+        self,
+        layer: nn.Module,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        if not self.use_eager_qsa:
+            super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+            return
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        qsa_eager.store_cache_rows(key_cache, slot_mapping, key)
+        qsa_eager.store_cache_rows(value_cache, slot_mapping, value)
 
     def forward_qsa(
         self,
@@ -294,6 +311,19 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         logical_indices = topk_buffer[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        if self.use_eager_qsa:
+            qsa_eager.sparse_paged_attention(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                self.scale,
+                output_gate[:num_tokens],
+                output[:num_tokens],
+            )
+            return output
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # The cache is allocated as uint8; reinterpret the e4m3 bytes
@@ -456,6 +486,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.layer_name = f"{prefix}.attn"
         self.attn_type = AttentionType.DECODER
         self.kv_cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
+        if current_platform.device_name in ("cpu", "mcpu") and (
+            not text_only
+            or not model_config.enforce_eager
+            or vllm_config.num_speculative_tokens
+            or self.kv_cache_dtype not in ("auto", "bfloat16")
+        ):
+            raise NotImplementedError(
+                "CPU/MCPU QSA requires text-only eager inference with BF16 KV "
+                "and no speculative decoding"
+            )
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
