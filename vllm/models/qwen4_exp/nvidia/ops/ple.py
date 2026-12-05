@@ -258,6 +258,19 @@ def _ple_gate(
         raise ValueError("key, value, and hidden must have the same dtype")
     if key.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("PLE gate supports BF16 and FP16 inputs")
+    if key.device.type in ("cpu", "mcpu"):
+        dtype = key.dtype
+
+        def normalize(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            grouped = x.float().unflatten(-1, (hc, h))
+            rms_inv = (grouped.square().mean(-1, keepdim=True) + eps).rsqrt()
+            return (grouped * rms_inv * (1 + weight.float().view(hc, h))).to(dtype)
+
+        products = normalize(key, norm_key_w) * normalize(hidden, norm_query_w)
+        dot = (products.sum(-1, keepdim=True).float() * h**-0.5).to(dtype)
+        gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
+        gated = (gate * value.unsqueeze(-2)).flatten(-2)
+        return gated, normalize(gated, norm_conv_w).flatten(-2)
     gated = torch.empty_like(hidden)
     normed = torch.empty_like(hidden)
     _ple_gate_kernel[(num_tokens, hc)](
@@ -569,6 +582,61 @@ def _ple_conv_writeback_kernel(
         )
 
 
+def _ple_conv_eager(
+    inputs: torch.Tensor,
+    residual: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    state_indices: torch.Tensor,
+    outer_residual: torch.Tensor,
+    dilation: int,
+    query_start_loc: torch.Tensor | None,
+    has_initial_states: torch.Tensor | None,
+    token_indices: torch.Tensor | None,
+) -> None:
+    slots = state_indices.tolist()
+    offsets = (
+        list(range(len(slots) + 1))
+        if query_start_loc is None
+        else query_start_loc.tolist()
+    )
+    initial_states = (
+        [True] * len(slots)
+        if has_initial_states is None
+        else has_initial_states.tolist()
+    )
+    token_map = None if token_indices is None else token_indices.tolist()
+    state_len = (conv_weights.shape[1] - 1) * dilation
+    weights = conv_weights.float()
+    for req, slot in enumerate(slots):
+        start, end = offsets[req : req + 2]
+        rows = list(range(start, end)) if token_map is None else token_map[start:end]
+        if not rows:
+            continue
+        if slot == NULL_BLOCK_ID:
+            for row in rows:
+                residual[row].add_(outer_residual[row])
+            continue
+
+        state = conv_state[slot, :, :state_len].T
+        history = torch.cat(
+            (
+                state if initial_states[req] else torch.zeros_like(state),
+                torch.stack([inputs[row] for row in rows]),
+            )
+        ).float()
+        convolved = torch.zeros_like(history[: len(rows)])
+        for tap in range(conv_weights.shape[1]):
+            first = tap * dilation
+            convolved.add_(history[first : first + len(rows)] * weights[:, tap])
+        convolved = torch.nn.functional.silu(convolved.to(residual.dtype))
+        for row, value in zip(rows, convolved):
+            residual[row].add_(value)
+            residual[row].add_(outer_residual[row])
+        if state_len:
+            state.copy_(history[-state_len:])
+
+
 def ple_conv(
     inputs: torch.Tensor,
     residual: torch.Tensor,
@@ -623,6 +691,25 @@ def ple_conv(
         has_initial_states_arg = True
     else:
         raise ValueError(f"Unsupported short-conv mode: {mode}")
+
+    if inputs.device.type in ("cpu", "mcpu"):
+        if mode == "spec":
+            raise NotImplementedError(
+                "CPU/MCPU PLE does not support speculative decode"
+            )
+        _ple_conv_eager(
+            inputs,
+            residual,
+            conv_state,
+            conv_weights,
+            state_indices,
+            outer_residual,
+            dilation,
+            query_start_loc,
+            has_initial_states,
+            token_indices,
+        )
+        return
 
     num_warps = 4 if mode == "prefill" else 8
     launch_pdl = current_platform.is_arch_support_pdl()

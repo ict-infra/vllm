@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.common import qsa_cache
+from vllm.models.qwen4_exp.common import qsa_cache, qsa_eager
 from vllm.models.qwen4_exp.common.qsa_cache import QSAMetadataBuilder
 from vllm.models.qwen4_exp.nvidia import indexer_qsa
 from vllm.models.qwen4_exp.nvidia import (
@@ -245,6 +245,70 @@ def _qsa_sparse_paged_attention_reference(
         probabilities = torch.softmax(scores * softmax_scale, dim=-1)
         output[row] = torch.einsum("hk,khd->hd", probabilities, values).to(q.dtype)
     return output
+
+
+def test_eager_qsa_compresses_across_a_chunk_boundary() -> None:
+    ring = torch.zeros(3, 4, 1, 2)
+    ring[2, 0, 0] = torch.tensor([1.0, 5.0])
+    keys = torch.tensor([[[2.0, 6.0]], [[3.0, 7.0]], [[4.0, 8.0]]])
+    raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 0]),
+        logical_positions=torch.tensor([5, 6, 7]),
+        query_start_loc=torch.tensor([0, 3]),
+        block_table=torch.tensor([[2]]),
+    )
+    compressed = SimpleNamespace(
+        compress_ratio=4, slot_mapping=torch.tensor([-1, -1, 1])
+    )
+
+    pooled, first_positions = qsa_eager.compress_key_groups(keys, ring, raw, compressed)
+
+    torch.testing.assert_close(pooled[-1], torch.tensor([[2.5, 6.5]]))
+    assert first_positions[-1].item() == 4
+
+
+def test_eager_qsa_selects_paged_groups_and_tail_for_each_request() -> None:
+    torch.manual_seed(3)
+    metadata = SimpleNamespace(
+        compress_ratio=2,
+        token_to_req=torch.tensor([0, 1, 1]),
+        logical_positions=torch.tensor([4, 0, 4]),
+        visible_blocks=torch.tensor([2, 0, 2]),
+        block_table=torch.tensor([[2, 1], [0, 3]]),
+    )
+    scores_query = torch.tensor([[[1.0]], [[1.0]], [[1.0]]])
+    compressed = torch.tensor([0.0, 5.0, 2.0, 4.0]).view(4, 1, 1, 1)
+    selection = torch.empty(3, 4, dtype=torch.int32)
+    qsa_eager.select_tokens(scores_query, compressed, metadata, 2, selection)
+    assert selection.tolist() == [[2, 3, 4, 3], [0, -1, -1, 1], [2, 3, 4, 3]]
+
+    query = torch.randn(3, 4, 8)
+    key = torch.randn(4, 4, 2, 8)
+    value = torch.randn_like(key)
+    gate = torch.randn(3, 32)
+    out = torch.zeros_like(query)
+    scale = 8**-0.5
+    qsa_eager.sparse_paged_attention(
+        query,
+        key,
+        value,
+        selection,
+        metadata.block_table,
+        metadata.token_to_req,
+        scale,
+        gate,
+        out,
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        query,
+        key,
+        value,
+        selection[:, :-1],
+        metadata.block_table,
+        metadata.token_to_req,
+        scale,
+    )
+    torch.testing.assert_close(out, expected * gate.view_as(expected).sigmoid())
 
 
 @requires_qsa_kernels

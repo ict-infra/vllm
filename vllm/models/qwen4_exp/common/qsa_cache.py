@@ -618,6 +618,11 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         else:
             self.compress_ratio = 1
         self.storage_block_size = kv_cache_spec.num_states
+        self.build_metadata = (
+            _build_qsa_metadata_torch
+            if device.type in ("cpu", "mcpu", "privateuseone")
+            else build_qsa_metadata
+        )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.token_to_req_buffer = torch.empty(
             max_tokens, dtype=torch.int32, device=device
@@ -684,7 +689,7 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             ) // self.compress_ratio
             k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
         token_to_req, logical_positions, visible_blocks, slot_mapping = (
-            build_qsa_metadata(
+            self.build_metadata(
                 common_attn_metadata,
                 self.token_to_req_buffer,
                 self.logical_positions_buffer,

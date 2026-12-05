@@ -15,6 +15,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
+from ..common import qsa_eager
 from ..common.qsa_cache import (
     QSACompressedKeyCache,
     QSAForwardMetadata,
@@ -272,13 +273,6 @@ class QSAIndexer(nn.Module):
                 return out, None
             return result, None
 
-        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
-        from .ops.qsa_indexer import (
-            expand_qsa_block_indices,
-            qsa_select_paged_decode,
-            qsa_select_paged_prefill,
-        )
-
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
         projected_qk = projected_qk[:num_tokens]
@@ -293,6 +287,38 @@ class QSAIndexer(nn.Module):
         )
         raw_key_state_cache = self.raw_key_cache
         compressed_key_cache = self.compressed_key_cache.kv_cache
+
+        if getattr(getattr(attn, "impl", None), "use_eager_qsa", False):
+            if self.indexer_dtype != torch.bfloat16:
+                raise NotImplementedError("CPU/MCPU QSA requires a BF16 indexer cache")
+            assert out is not None
+            raw_key_cache = raw_key_state_cache.key_cache
+            raw_keys = raw_keys.reshape(-1, 1, self.index_head_dim)
+            q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
+            q = self._apply_eager_norm_rope(self.q_layernorm, positions, q)
+            pooled, first_positions = qsa_eager.compress_key_groups(
+                raw_keys, raw_key_cache, raw_metadata, compressed_metadata
+            )
+            compressed_keys = self._apply_eager_norm_rope(
+                self.k_layernorm, first_positions, pooled
+            )
+            qsa_eager.store_cache_rows(
+                compressed_key_cache, compressed_metadata.slot_mapping, compressed_keys
+            )
+            qsa_eager.store_cache_rows(
+                raw_key_cache, raw_metadata.slot_mapping, raw_keys
+            )
+            qsa_eager.select_tokens(
+                q, compressed_key_cache, compressed_metadata, self.token_topk, out
+            )
+            return out, None
+
+        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+        from .ops.qsa_indexer import (
+            expand_qsa_block_indices,
+            qsa_select_paged_decode,
+            qsa_select_paged_prefill,
+        )
 
         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
         if attn.use_fused_qsa_prepare:
@@ -473,6 +499,18 @@ class QSAIndexer(nn.Module):
             out,
         )
         return out, main_outputs
+
+    def _apply_eager_norm_rope(
+        self, norm: GemmaRMSNorm, positions: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        normed = norm(x)
+        rotary = self.rotary_emb
+        cache = rotary._match_cos_sin_cache_dtype(normed)  # noqa: SLF001
+        cos, sin = cache.index_select(0, positions).chunk(2, dim=-1)
+        rotated = rotary.apply_rotary_emb.forward_native(
+            normed[..., : rotary.rotary_dim], cos, sin
+        )
+        return torch.cat((rotated, normed[..., rotary.rotary_dim :]), dim=-1)
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]
