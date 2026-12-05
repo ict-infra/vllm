@@ -404,6 +404,16 @@ class HFConfigParser(ConfigParserBase):
             }
             kwargs.setdefault("name_or_path", str(model))
             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
+        elif model_type == "qwen4_moe":
+            from transformers import Qwen4ExpConfig
+
+            # The native vLLM model shares the Qwen4Exp config implementation.
+            for section in ("text", "vision"):
+                if (nested_config := config_dict.get(f"{section}_config")) is not None:
+                    nested_config["model_type"] = f"qwen4_exp_{section}"
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
         elif model_type in _ARCHITECTURE_TO_MODEL_TYPE.values():
             from transformers import CONFIG_MAPPING
 

@@ -27,6 +27,43 @@ from vllm.transformers_utils.config import (
 from vllm.transformers_utils.configs.mistral import adapt_config_dict
 
 
+def test_qwen4_moe_checkpoint_uses_qwen4_exp_config(tmp_path):
+    from transformers import Qwen4ExpConfig
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "num_hidden_layers": 2,
+                    "layer_types": ["linear_attention", "full_attention"],
+                    "indexer_budget": 2048,
+                    "indexer_compress_ratio": 4,
+                    "indexer_head_dim": 128,
+                    "indexer_kv_heads": 1,
+                    "indexer_n_heads": 4,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000000,
+                        "partial_rotary_factor": 0.25,
+                    },
+                },
+                "vision_config": {"model_type": "qwen4_moe_vision"},
+            }
+        )
+    )
+
+    _, config = config_module.HFConfigParser().parse(tmp_path, trust_remote_code=False)
+
+    assert isinstance(config, Qwen4ExpConfig)
+    assert config.architectures == ["Qwen4MoeForConditionalGeneration"]
+    assert config.text_config.layer_types == ["linear_attention", "indexed_attention"]
+    assert config.text_config.indexer_budget == 2048
+    assert config.vision_config.model_type == "qwen4_exp_vision"
+
+
 @pytest.mark.parametrize("layout", ["mixed", "flat"])
 def test_gemma4_dspark_rope_config_preserves_parameters(tmp_path, layout):
     """Remove redundant shared entries while preserving per-layer and flat RoPE."""
