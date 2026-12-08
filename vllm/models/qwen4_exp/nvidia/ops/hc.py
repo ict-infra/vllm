@@ -181,6 +181,16 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
     assert gate.stride(1) == 1
 
     HC_DIM = DIM // hc_count
+    if (
+        x.device.type == "mcpu"
+        and x.dtype == gate.dtype == torch.bfloat16
+        and hc_count == 4
+        and HC_DIM == 2048
+        and hasattr(torch.ops.torch_xcpu, "qwen4_hc_gate_mix")
+    ):
+        out = x.new_empty(N, HC_DIM)
+        torch.ops.torch_xcpu.qwen4_hc_gate_mix(out, x, gate)
+        return out
     if x.device.type in ("cpu", "mcpu"):
         return (
             (x.float() * gate.float().sigmoid())
@@ -396,6 +406,20 @@ def _hc_combine_norm(
     assert norm_weight.is_contiguous()
     assert norm_weight.numel() in (hc_dim, DIM)
 
+    if (
+        residual.device.type == "mcpu"
+        and residual.dtype == block_output.dtype == norm_weight.dtype == torch.bfloat16
+        and (injection_logits is None or injection_logits.dtype == torch.bfloat16)
+        and hc_count == 4
+        and hc_dim == 2048
+        and hasattr(torch.ops.torch_xcpu, "qwen4_hc_combine_norm")
+    ):
+        out = residual.new_empty(residual.shape)
+        y = residual.new_empty(residual.shape)
+        torch.ops.torch_xcpu.qwen4_hc_combine_norm(
+            out, y, residual, block_output, injection_logits, norm_weight, eps
+        )
+        return out, y
     if residual.device.type in ("cpu", "mcpu"):
         combined = _hc_combine(residual, block_output, injection_logits, hc_count)
         return combined, _grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)

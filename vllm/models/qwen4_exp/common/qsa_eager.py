@@ -12,6 +12,15 @@ from .qsa_cache import QSAForwardMetadata
 def store_cache_rows(
     cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor
 ) -> None:
+    if (
+        rows.device.type == "mcpu"
+        and rows.dtype == cache.dtype == torch.bfloat16
+        and rows.shape[-1] in (128, 256)
+        and rows.stride(-1) == cache.stride(-1) == 1
+        and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
+    ):
+        torch.ops.torch_xcpu.qwen4_store_cache_rows(cache, slots, rows)
+        return
     page_size = cache.shape[1]
     for row, slot in enumerate(slots.tolist()):
         if slot >= 0:

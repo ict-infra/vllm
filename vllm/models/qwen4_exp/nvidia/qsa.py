@@ -528,6 +528,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        self.xthd_qsa_budget = (
+            min(self.indexer.token_topk, 2048)
+            if current_platform.device_name == "mcpu"
+            and model_config.dtype == torch.bfloat16
+            and self.head_dim == 256
+            and hasattr(torch.ops.torch_xcpu, "qwen4_paged_gqa")
+            else 0
+        )
+        # Long-context engines need the compressed state even during early
+        # steps whose queries can still attend every visible token.
+        self.skip_qsa_indexer = model_config.max_model_len <= self.xthd_qsa_budget
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels.
@@ -619,16 +630,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        selected, main_outputs = self.indexer(
-            projected_qk,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
-        )
-        if selected.shape != (num_tokens, self.indexer.packed_output_width):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
+        main_outputs = None
+        if not self.skip_qsa_indexer:
+            selected, main_outputs = self.indexer(
+                projected_qk,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=main_metadata.slot_mapping,
+            )
+            if selected.shape != (num_tokens, self.indexer.packed_output_width):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if main_outputs is None:
             assert key is not None and value is not None
@@ -642,6 +655,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             query, output_gate = main_outputs
         assert query is not None and output_gate is not None
+        if 0 < main_metadata.max_seq_len <= self.xthd_qsa_budget:
+            key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
+                self.head_dim, dim=-1
+            )
+            torch.ops.torch_xcpu.qwen4_paged_gqa(
+                output[:num_tokens],
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                output_gate[:num_tokens],
+                main_metadata.block_table,
+                side_metadata.token_to_req[:num_tokens],
+                side_metadata.logical_positions[:num_tokens],
+                impl.scale,
+                main_metadata.max_seq_len,
+            )
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
+            return
         impl.forward_qsa(
             self,
             query,
