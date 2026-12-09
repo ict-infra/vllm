@@ -3,6 +3,7 @@
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
 import torch
+from torch.nn import functional as F
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -62,6 +63,15 @@ def _grouped_gemma_rmsnorm(
     group_dim = DIM // num_groups
     assert weight.numel() in (group_dim, DIM)
 
+    if x.device.type in ("cpu", "mcpu"):
+        grouped = x.float().unflatten(-1, (num_groups, group_dim))
+        normalized = grouped * (grouped.square().mean(-1, keepdim=True) + eps).rsqrt()
+        return (
+            (normalized * (1 + weight.float().reshape(-1, group_dim)))
+            .flatten(-2)
+            .to(x.dtype)
+        )
+
     y = x.new_empty(x.shape)
     _grouped_gemma_rmsnorm_kernel[(N * num_groups,)](
         x,
@@ -108,6 +118,9 @@ def _hc_silu_kernel(
 def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     num_tokens, DIM = x.shape
     assert x.stride(1) == 1
+
+    if x.device.type in ("cpu", "mcpu"):
+        return F.silu(x.float() / hc_count).to(x.dtype)
 
     output = x.new_empty(x.shape)
     _hc_silu_kernel[(num_tokens,)](
@@ -168,6 +181,23 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
     assert gate.stride(1) == 1
 
     HC_DIM = DIM // hc_count
+    if (
+        x.device.type == "mcpu"
+        and x.dtype == gate.dtype == torch.bfloat16
+        and hc_count == 4
+        and HC_DIM == 2048
+        and hasattr(torch.ops.torch_xcpu, "qwen4_hc_gate_mix")
+    ):
+        out = x.new_empty(N, HC_DIM)
+        torch.ops.torch_xcpu.qwen4_hc_gate_mix(out, x, gate)
+        return out
+    if x.device.type in ("cpu", "mcpu"):
+        return (
+            (x.float() * gate.float().sigmoid())
+            .unflatten(-1, (hc_count, HC_DIM))
+            .mean(-2)
+            .to(x.dtype)
+        )
     out = x.new_empty(N, HC_DIM)
     BLOCK_SIZE = 512
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
@@ -247,6 +277,17 @@ def _hc_combine(
     if injection_logits is not None:
         assert injection_logits.shape == (N, hc_count)
         assert injection_logits.stride(1) == 1
+
+    if residual.device.type in ("cpu", "mcpu"):
+        block = block_output.float().unsqueeze(-2)
+        if injection_logits is not None:
+            scale = (injection_logits.float() / hc_count).sigmoid() * 2
+            block = block * scale.unsqueeze(-1)
+        return (
+            (residual.float().unflatten(-1, (hc_count, hc_dim)) + block)
+            .flatten(-2)
+            .to(residual.dtype)
+        )
 
     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
 
@@ -364,6 +405,24 @@ def _hc_combine_norm(
         assert injection_logits.stride(1) == 1
     assert norm_weight.is_contiguous()
     assert norm_weight.numel() in (hc_dim, DIM)
+
+    if (
+        residual.device.type == "mcpu"
+        and residual.dtype == block_output.dtype == norm_weight.dtype == torch.bfloat16
+        and (injection_logits is None or injection_logits.dtype == torch.bfloat16)
+        and hc_count == 4
+        and hc_dim == 2048
+        and hasattr(torch.ops.torch_xcpu, "qwen4_hc_combine_norm")
+    ):
+        out = residual.new_empty(residual.shape)
+        y = residual.new_empty(residual.shape)
+        torch.ops.torch_xcpu.qwen4_hc_combine_norm(
+            out, y, residual, block_output, injection_logits, norm_weight, eps
+        )
+        return out, y
+    if residual.device.type in ("cpu", "mcpu"):
+        combined = _hc_combine(residual, block_output, injection_logits, hc_count)
+        return combined, _grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)
 
     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
 
