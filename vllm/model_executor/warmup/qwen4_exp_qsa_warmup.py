@@ -30,7 +30,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             indexer = layer
         elif owner is None and isinstance(layer, attn_module.Qwen4ExpQSAAttention):
             owner = layer
-    if indexer is None or owner is None:
+    if indexer is None or owner is None or owner.impl.use_eager_qsa:
         return
 
     runner = worker.model_runner
