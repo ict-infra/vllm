@@ -488,7 +488,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
         if current_platform.device_name in ("cpu", "mcpu") and (
             not text_only
-            or not model_config.enforce_eager
             or vllm_config.num_speculative_tokens
             or self.kv_cache_dtype not in ("auto", "bfloat16")
         ):
@@ -539,6 +538,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # Long-context engines need the compressed state even during early
         # steps whose queries can still attend every visible token.
         self.skip_qsa_indexer = model_config.max_model_len <= self.xthd_qsa_budget
+        self.use_mcpu_compiled_qsa = (
+            current_platform.device_name == "mcpu" and not model_config.enforce_eager
+        )
+        if self.impl.use_eager_qsa and not model_config.enforce_eager:
+            parallel = vllm_config.parallel_config
+            if not (
+                self.use_mcpu_compiled_qsa
+                and self.skip_qsa_indexer
+                and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
+                and parallel.data_parallel_size == 1
+                and parallel.tensor_parallel_size == 1
+                and parallel.pipeline_parallel_size == 1
+            ):
+                raise NotImplementedError(
+                    "Qwen4 QSA compile requires single-rank MCPU, BF16 paged "
+                    "GQA and cache-store operators, and a model length within "
+                    "the QSA selection budget"
+                )
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels.
@@ -630,6 +647,35 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        if self.use_mcpu_compiled_qsa:
+            assert query is not None and key is not None and value is not None
+            assert output_gate is not None
+            key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
+                self.head_dim, dim=-1
+            )
+            # In this mode there is no graph padding. Per-row positions
+            # preserve the causal limit, and the fixed bound only selects
+            # the supported paged GQA kernel.
+            torch.ops.torch_xcpu.qwen4_store_cache_rows(
+                key_cache, main_metadata.slot_mapping, key
+            )
+            torch.ops.torch_xcpu.qwen4_store_cache_rows(
+                value_cache, main_metadata.slot_mapping, value
+            )
+            torch.ops.torch_xcpu.qwen4_paged_gqa(
+                output,
+                query,
+                key_cache,
+                value_cache,
+                output_gate,
+                main_metadata.block_table,
+                side_metadata.token_to_req,
+                side_metadata.logical_positions,
+                self.impl.scale,
+                self.xthd_qsa_budget,
+            )
+            return
+
         main_outputs = None
         if not self.skip_qsa_indexer:
             selected, main_outputs = self.indexer(
