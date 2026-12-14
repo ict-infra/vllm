@@ -7,6 +7,7 @@ import errno
 import socket
 import threading
 import time
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1581,6 +1582,119 @@ def test_pull_completion_requires_local_blocks(
 
     assert pull_meta.pull_tasks_count == 0
     assert worker.finished_recving_reqs == expected_finished
+
+
+@pytest.mark.parametrize(
+    "tp_rank,shared_groups,expected_blocks",
+    [
+        (1, set(), [[100, 101], [200]]),
+        (0, {0}, [[100, 101], [200]]),
+        (1, {0}, [[], [200]]),
+        (1, {0, 1}, [[], []]),
+        (2, {0}, [[100, 101], [200]]),
+        (3, {0}, [[], [200]]),
+    ],
+)
+def test_shared_kv_pull_keeps_completion_for_each_rank(
+    tp_rank, shared_groups, expected_blocks
+):
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.shutdown = MagicMock()
+    worker.tp_rank = tp_rank
+    worker.tp_size = 4
+    worker.is_kv_consumer = True
+    worker._shared_receive_groups = set()
+    worker.finished_recving_reqs = set()
+    connector = MooncakeConnector.__new__(MooncakeConnector)
+    connector.connector_worker = worker
+    connector.set_shared_receive_groups(2, shared_groups)
+    pull = PullReqMeta(
+        d_req_id="request",
+        transfer_id="transfer",
+        local_block_ids=[[100, 101], [200]],
+        remote_engine_id="prefill",
+        remote_bootstrap_addr="http://bootstrap:33333",
+        pull_tasks_count=1,
+    )
+
+    assert worker._get_pull_block_ids(pull) == expected_blocks
+    assert pull.local_block_ids == [[100, 101], [200]]
+    worker.process_pulling_result(
+        MooncakeXferResponse(
+            status=MooncakeXferResponseStatus.FINISH, ok_reqs=["request"]
+        ),
+        {"request": pull},
+    )
+    assert worker.finished_recving_reqs == {"request"}
+
+
+@pytest.mark.parametrize(
+    "shared_groups, expected_invalid", [(set(), {7, 8}), ({0}, {8}), ({0, 1}, set())]
+)
+def test_pull_failure_waits_for_other_producers(shared_groups, expected_invalid):
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.shutdown = MagicMock()
+    worker._shared_receive_groups = shared_groups
+    worker._is_hma_required = False
+    worker._invalid_block_ids = Queue()
+    worker.finished_recving_reqs = set()
+    worker.xfer_stats = MagicMock()
+    pull = PullReqMeta("request", "xfer", [[7], [8]], "prefill", "", pull_tasks_count=2)
+    first = {"request": pull}
+    second = first.copy()
+    error = MooncakeXferResponse(
+        status=MooncakeXferResponseStatus.FINISH, err_reqs=["request"]
+    )
+    success = MooncakeXferResponse(
+        status=MooncakeXferResponseStatus.FINISH, ok_reqs=["request"]
+    )
+
+    worker.process_pulling_result(error, first)
+    worker.process_pulling_result(error, first)
+    assert pull.pull_tasks_count == 1
+    assert not worker.finished_recving_reqs
+    assert not worker.get_block_ids_with_load_errors()
+
+    worker.process_pulling_result(success, second)
+    assert worker.finished_recving_reqs == {"request"}
+    assert worker.get_block_ids_with_load_errors() == expected_invalid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_groups", [set(), {0}])
+async def test_lost_reply_only_stops_worker_when_payload_may_still_be_written(
+    shared_groups,
+):
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.shutdown = MagicMock()
+    worker._shared_receive_enabled = True
+    worker._shared_receive_groups = shared_groups
+    worker._unconfirmed_pull_error = None
+    worker.finished_recving_reqs = set()
+    worker.xfer_stats = MagicMock()
+    worker.hostname = "consumer"
+    worker.rpc_port = worker.tp_rank = 0
+    worker.pp_size = worker.tp_size = 1
+    worker.async_zmq_ctx = MagicMock()
+    worker._encoder = MagicMock()
+    worker.kv_caches_base_addr = []
+    worker.block_len_per_layer = worker.kv_block_len_per_layer = []
+    worker.registered_layer_names = worker.registered_layer_indices = []
+    worker.registered_group_indices = worker.region_shared_groups = []
+    worker.region_row_offsets = []
+    pull = PullReqMeta("request", "xfer", [[7]], "prefill", "")
+    with patch_worker_dependencies() as mocks:
+        mocks["mock_socket_object"].recv.side_effect = zmq.Again()
+        await worker.receive_kv_from_single_worker(
+            "tcp://prefill:1234", {"request": pull}
+        )
+
+    if shared_groups:
+        assert await worker.fetch_finished_recving_reqs() == {"request"}
+    else:
+        assert not worker.finished_recving_reqs
+        with pytest.raises(RuntimeError, match="stopped writing shared KV"):
+            await worker.fetch_finished_recving_reqs()
 
 
 @pytest.mark.asyncio

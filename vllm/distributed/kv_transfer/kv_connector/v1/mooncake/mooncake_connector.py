@@ -652,10 +652,9 @@ class PullReqMeta:
     remote_bootstrap_addr: str
     # Set expire time to avoid infinitely sending requests.
     expire_time: float = float("inf")
-    # Designed for one D pairing to multiple P
-    pull_tasks_count: int = 0
-    # Set once any worker reports a failure, so a success from another worker
-    # for the same request is not counted afterwards.
+    # The bootstrap attempt counts as one until the producer workers are known.
+    pull_tasks_count: int = 1
+    # A failed payload must be reported only after all producers finish.
     failed: bool = False
 
 
@@ -803,6 +802,17 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
+
+    def set_shared_receive_groups(
+        self, tp_group_size: int, group_ids: set[int]
+    ) -> None:
+        """Let the first TP rank in each shared domain receive those KV groups."""
+        worker = self.connector_worker
+        assert worker is not None and worker.is_kv_consumer
+        assert tp_group_size > 0 and worker.tp_size % tp_group_size == 0
+        worker._shared_receive_enabled = bool(group_ids) and tp_group_size > 1
+        if worker.tp_rank % tp_group_size != 0:
+            worker._shared_receive_groups = group_ids
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -1179,6 +1189,9 @@ class MooncakeConnectorWorker:
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
+        self._shared_receive_groups: set[int] = set()
+        self._shared_receive_enabled = False
+        self._unconfirmed_pull_error: str | None = None
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
@@ -2221,6 +2234,8 @@ class MooncakeConnectorWorker:
                 )
 
     async def fetch_finished_recving_reqs(self) -> set[ReqId]:
+        if self._unconfirmed_pull_error is not None:
+            raise RuntimeError(self._unconfirmed_pull_error)
         finished_recving_reqs = self.finished_recving_reqs
         self.finished_recving_reqs = set()
         return finished_recving_reqs
@@ -2319,7 +2334,7 @@ class MooncakeConnectorWorker:
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        req_ids = set(pull_metas)
+        pending = pull_metas.copy()
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -2327,7 +2342,7 @@ class MooncakeConnectorWorker:
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
             req_blocks={
-                req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
+                req_id: (pull_meta.transfer_id, self._get_pull_block_ids(pull_meta))
                 for req_id, pull_meta in pull_metas.items()
             },
             kv_caches_base_addr=self.kv_caches_base_addr,
@@ -2347,10 +2362,13 @@ class MooncakeConnectorWorker:
             "Size of encoded MooncakeXferMetadata: %d bytes", len(encoded_data)
         )
         logger.debug(
-            "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
+            "Sending kv transfer request for %s on path: %s",
+            list(pending),
+            worker_addr,
         )
 
         # Send query for the request.
+        send_attempted = False
         try:
             with make_zmq_socket(
                 self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
@@ -2359,25 +2377,54 @@ class MooncakeConnectorWorker:
                 sock.setsockopt(
                     zmq.RCVTIMEO, (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
                 )
+                send_attempted = True
                 await sock.send(encoded_data)
                 while True:
                     ret_msg = await sock.recv()
                     response = self._xfer_resp_decoder.decode(ret_msg)
                     if response.status == MooncakeXferResponseStatus.ERROR:
                         self._handle_failed_recv(
-                            pull_metas,
-                            req_ids,
+                            pending,
+                            list(pending),
                             response.err_msg or "transfer error",
                         )
                         return
-                    self.process_pulling_result(response, pull_metas)
+                    self.process_pulling_result(response, pending)
                     if response.status == MooncakeXferResponseStatus.FINISH:
+                        self._handle_failed_recv(
+                            pending,
+                            list(pending),
+                            "producer finished without reporting the request",
+                        )
                         break
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
-            self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
-            return
+            if (
+                self._shared_receive_enabled
+                and send_attempted
+                and any(any(metadata.req_blocks[req_id][1]) for req_id in pending)
+            ):
+                # The producer may still hold the registered destination
+                # addresses. Stop the worker before the scheduler can reuse them.
+                self._unconfirmed_pull_error = (
+                    f"Could not confirm that Mooncake producer {worker_addr} "
+                    f"stopped writing shared KV: {e}"
+                )
+            else:
+                self._handle_failed_recv(
+                    pending, list(pending), f"transfer failed: {e}"
+                )
+
+    def _get_pull_block_ids(self, pull_meta: PullReqMeta) -> list[list[int]]:
+        # Peers still exchange completion with their paired producer. Keep
+        # the scheduler's block IDs for local completion.
+        if not self._shared_receive_groups:
+            return pull_meta.local_block_ids
+        return [
+            [] if group_id in self._shared_receive_groups else block_ids
+            for group_id, block_ids in enumerate(pull_meta.local_block_ids)
+        ]
 
     def _handle_failed_recv(
         self,
@@ -2385,33 +2432,34 @@ class MooncakeConnectorWorker:
         req_ids: Collection[ReqId],
         reason: str,
     ) -> None:
-        """Report a failed remote KV load so the scheduler can fail or recompute it."""
-        failed: list[ReqId] = []
+        """Retire one producer's failed pulls."""
         for req_id in req_ids:
-            pull_meta = pull_metas.get(req_id)
-            if pull_meta is None or pull_meta.failed:
+            pull_meta = pull_metas.pop(req_id, None)
+            if pull_meta is None:
                 continue
-            pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
+            if any(self._get_pull_block_ids(pull_meta)):
+                pull_meta.failed = True
+                self.xfer_stats.record_failed_recv()
+                logger.error("pulling kv_caches for %s failed: %s", req_id, reason)
+            else:
+                logger.warning(
+                    "Mooncake acknowledgement for %s failed: %s", req_id, reason
+                )
+            self._complete_pull(pull_meta)
 
-            invalid = {b for group in pull_meta.local_block_ids for b in group}
-            if not invalid:
-                # A pull with no local blocks only asks P to release its blocks
-                # for a request that never reached the scheduler (see
-                # AsyncLLM.notify_kv_transfer_request_rejected, which submits an
-                # abort_immediately request just to run request_finished). No D
-                # request is waiting on a load, and reporting one here would trip
-                # the scheduler's `assert req_id in self.requests`.
-                continue
+    def _complete_pull(self, pull_meta: PullReqMeta) -> None:
+        # The receiver loop serializes updates from different producers.
+        pull_meta.pull_tasks_count -= 1
+        if pull_meta.pull_tasks_count or not any(pull_meta.local_block_ids):
+            return
+        if pull_meta.failed:
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
-                self._invalid_block_ids.put(invalid)
-            self.finished_recving_reqs.add(pull_meta.d_req_id)
-
-        if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+                self._invalid_block_ids.put(
+                    {b for group in self._get_pull_block_ids(pull_meta) for b in group}
+                )
+        self.finished_recving_reqs.add(pull_meta.d_req_id)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain the blocks whose remote KV load failed since the last call."""
@@ -2431,15 +2479,9 @@ class MooncakeConnectorWorker:
         ok_reqs: list[ReqId] = response.ok_reqs or []
 
         for req_id in ok_reqs:
-            pull_meta = pull_metas[req_id]
-            if pull_meta.failed:
-                continue
-            # No race because we are in async loop.
-            pull_meta.pull_tasks_count -= 1
-            # Empty pulls only release the producer's blocks; the consumer
-            # did not enter WAITING_FOR_REMOTE_KVS.
-            if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
-                self.finished_recving_reqs.add(pull_meta.d_req_id)
+            pull_meta = pull_metas.pop(req_id, None)
+            if pull_meta is not None:
+                self._complete_pull(pull_meta)
 
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
