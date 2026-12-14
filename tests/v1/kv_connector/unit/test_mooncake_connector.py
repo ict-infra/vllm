@@ -1669,6 +1669,7 @@ async def test_lost_reply_only_stops_worker_when_payload_may_still_be_written(
     worker.shutdown = MagicMock()
     worker._shared_receive_enabled = True
     worker._shared_receive_groups = shared_groups
+    worker._skip_receive_layer_names = []
     worker._unconfirmed_pull_error = None
     worker.finished_recving_reqs = set()
     worker.xfer_stats = MagicMock()
@@ -2256,6 +2257,27 @@ def test_pp_mismatch_rejects_opaque_row_in_both_directions():
     assert not _pp_mismatch_hides_packed_layers(
         2, 1, local_has_opaque_row=False, **page_view
     )
+
+
+def test_prepare_transfer_regions_can_skip_one_layer_in_a_group():
+    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    names = worker.registered_layer_names
+    regions = worker._get_transfer_regions(
+        worker.kv_caches_base_addr,
+        worker.block_len_per_layer,
+        worker.kv_block_len_per_layer,
+        names,
+        worker.registered_layer_indices,
+        worker.registered_group_indices,
+        worker.region_shared_groups,
+        worker.region_row_offsets,
+    )
+    meta = _xfer_meta([regions[0]], {}, remote_tp_size=worker.tp_size)
+    assert worker._prepare_transfer_regions(meta)[2] is not None
+    meta.skip_layer_names = [names[1]]
+    local, remote, error = worker._prepare_transfer_regions(meta)
+    assert error is None
+    assert local == remote == [regions[0]]
 
 
 def test_prepare_transfer_regions_reuses_success_and_error():

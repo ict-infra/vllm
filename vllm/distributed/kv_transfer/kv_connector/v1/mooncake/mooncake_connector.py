@@ -622,6 +622,7 @@ class MooncakeXferMetadata(
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
     remote_pp_size: int = 1
+    skip_layer_names: list[str] = msgspec.field(default_factory=list)
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -804,15 +805,26 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker.register_kv_caches(kv_caches)
 
     def set_shared_receive_groups(
-        self, tp_group_size: int, group_ids: set[int]
+        self,
+        tp_group_size: int,
+        group_ids: set[int],
+        *,
+        layer_names: set[str] | None = None,
+        has_private_draft: bool = False,
     ) -> None:
         """Let the first TP rank in each shared domain receive those KV groups."""
         worker = self.connector_worker
         assert worker is not None and worker.is_kv_consumer
         assert tp_group_size > 0 and worker.tp_size % tp_group_size == 0
-        worker._shared_receive_enabled = bool(group_ids) and tp_group_size > 1
+        worker._shared_receive_enabled = (
+            bool(group_ids or layer_names) and tp_group_size > 1
+        )
+        worker._require_matching_tp = (
+            has_private_draft and worker._shared_receive_enabled
+        )
         if worker.tp_rank % tp_group_size != 0:
             worker._shared_receive_groups = group_ids
+            worker._skip_receive_layer_names = sorted(layer_names or ())
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -1190,6 +1202,8 @@ class MooncakeConnectorWorker:
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
         self._shared_receive_groups: set[int] = set()
+        self._skip_receive_layer_names: list[str] = []
+        self._require_matching_tp = False
         self._shared_receive_enabled = False
         self._unconfirmed_pull_error: str | None = None
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
@@ -2335,6 +2349,16 @@ class MooncakeConnectorWorker:
         pull_metas: dict[ReqId, PullReqMeta],
     ):
         pending = pull_metas.copy()
+        skipped = set(self._skip_receive_layer_names)
+        region_ids = [
+            i
+            for i, name in enumerate(self.registered_layer_names)
+            if name not in skipped
+        ]
+
+        def selected(values: list) -> list:
+            return [values[i] for i in region_ids] if skipped else values
+
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -2345,16 +2369,17 @@ class MooncakeConnectorWorker:
                 req_id: (pull_meta.transfer_id, self._get_pull_block_ids(pull_meta))
                 for req_id, pull_meta in pull_metas.items()
             },
-            kv_caches_base_addr=self.kv_caches_base_addr,
-            block_lens=self.block_len_per_layer,
-            kv_block_lens=self.kv_block_len_per_layer,
-            registered_layer_names=self.registered_layer_names,
-            registered_layer_indices=self.registered_layer_indices,
-            registered_group_indices=self.registered_group_indices,
+            kv_caches_base_addr=selected(self.kv_caches_base_addr),
+            block_lens=selected(self.block_len_per_layer),
+            kv_block_lens=selected(self.kv_block_len_per_layer),
+            registered_layer_names=selected(self.registered_layer_names),
+            registered_layer_indices=selected(self.registered_layer_indices),
+            registered_group_indices=selected(self.registered_group_indices),
             registered_shared_group_ids=[
-                list(groups) for groups in self.region_shared_groups
+                list(groups) for groups in selected(self.region_shared_groups)
             ],
-            registered_row_offsets=self.region_row_offsets,
+            registered_row_offsets=selected(self.region_row_offsets),
+            skip_layer_names=self._skip_receive_layer_names,
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -2524,9 +2549,15 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
-            self._tp_size[remote_engine_id]
-        )
+        remote_tp_size = self._tp_size[remote_engine_id]
+        if self._require_matching_tp and remote_tp_size != self.tp_size:
+            self._handle_failed_recv(
+                pull_metas,
+                list(pull_metas),
+                "Mooncake shared KV with private draft layers requires matching P/D TP",
+            )
+            return
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
         worker_addrs: list[str] = []
         selected_remote_pp: dict[int, list[int]] = {}
         for remote_tp_rank in remote_tp_ranks:
@@ -2653,6 +2684,7 @@ class MooncakeConnectorWorker:
             tuple(meta.registered_group_indices),
             tuple(tuple(groups) for groups in meta.registered_shared_group_ids),
             tuple(meta.registered_row_offsets),
+            tuple(meta.skip_layer_names),
         )
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
@@ -2713,6 +2745,11 @@ class MooncakeConnectorWorker:
             remote_shared,
             remote_row_offsets,
         )
+        if meta.skip_layer_names:
+            # Older producers reject the missing destinations instead of
+            # writing shared pages. Keep filtered spans from promoting a row.
+            skipped = set(meta.skip_layer_names)
+            local_regions = [r for r in local_regions if r.layer_name not in skipped]
         pre_align_local = local_regions
         pre_align_remote = remote_regions
         local_regions, remote_regions, align_err = _align_transfer_regions(
@@ -2734,10 +2771,14 @@ class MooncakeConnectorWorker:
         # gating on use_mla alone would promote and then fail the length check
         # for a non-replicated MLA rank with tp_ratio != 1.
         tp_ratio = _get_tp_ratio(self.tp_size, meta.remote_tp_size)
-        if tp_ratio == 1 or self._producer_cache_is_replicated():
-            covered_both_sides = len(local_regions) == len(pre_align_local) and len(
-                remote_regions
-            ) == len(pre_align_remote)
+        # Coalescing may span padding or omitted layers in a packed row.
+        if not meta.skip_layer_names and (
+            tp_ratio == 1 or self._producer_cache_is_replicated()
+        ):
+            covered_both_sides = (
+                len(local_regions) == len(pre_align_local)
+                and len(remote_regions) == len(pre_align_remote)
+            )
             n_aligned = len(local_regions)
             local_regions, remote_regions = _coalesce_contiguous_transfer_regions(
                 local_regions,
