@@ -1583,6 +1583,50 @@ def test_pull_completion_requires_local_blocks(
     assert worker.finished_recving_reqs == expected_finished
 
 
+@pytest.mark.parametrize(
+    "tp_rank,shared_groups,expected_blocks",
+    [
+        (1, set(), [[100, 101], [200]]),
+        (0, {0}, [[100, 101], [200]]),
+        (1, {0}, [[], [200]]),
+        (1, {0, 1}, [[], []]),
+        (2, {0}, [[100, 101], [200]]),
+        (3, {0}, [[], [200]]),
+    ],
+)
+def test_shared_kv_pull_keeps_completion_for_each_rank(
+    tp_rank, shared_groups, expected_blocks
+):
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.shutdown = MagicMock()
+    worker.tp_rank = tp_rank
+    worker.tp_size = 4
+    worker.is_kv_consumer = True
+    worker._shared_receive_groups = set()
+    worker.finished_recving_reqs = set()
+    connector = MooncakeConnector.__new__(MooncakeConnector)
+    connector.connector_worker = worker
+    connector.set_shared_receive_groups(2, shared_groups)
+    pull = PullReqMeta(
+        d_req_id="request",
+        transfer_id="transfer",
+        local_block_ids=[[100, 101], [200]],
+        remote_engine_id="prefill",
+        remote_bootstrap_addr="http://bootstrap:33333",
+        pull_tasks_count=1,
+    )
+
+    assert worker._get_pull_block_ids(pull) == expected_blocks
+    assert pull.local_block_ids == [[100, 101], [200]]
+    worker.process_pulling_result(
+        MooncakeXferResponse(
+            status=MooncakeXferResponseStatus.FINISH, ok_reqs=["request"]
+        ),
+        {"request": pull},
+    )
+    assert worker.finished_recving_reqs == {"request"}
+
+
 @pytest.mark.asyncio
 async def test_kv_consumuer(monkeypatch):
     """Simulates a Consumer Worker (Decoder) initiating a pull from a Producer.

@@ -804,6 +804,16 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def set_shared_receive_groups(
+        self, tp_group_size: int, group_ids: set[int]
+    ) -> None:
+        """Let the first TP rank in each shared domain receive those KV groups."""
+        worker = self.connector_worker
+        assert worker is not None and worker.is_kv_consumer
+        assert tp_group_size > 0 and worker.tp_size % tp_group_size == 0
+        if worker.tp_rank % tp_group_size != 0:
+            worker._shared_receive_groups = group_ids
+
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
@@ -1179,6 +1189,7 @@ class MooncakeConnectorWorker:
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
+        self._shared_receive_groups: set[int] = set()
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
@@ -2327,7 +2338,7 @@ class MooncakeConnectorWorker:
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
             req_blocks={
-                req_id: (pull_meta.transfer_id, pull_meta.local_block_ids)
+                req_id: (pull_meta.transfer_id, self._get_pull_block_ids(pull_meta))
                 for req_id, pull_meta in pull_metas.items()
             },
             kv_caches_base_addr=self.kv_caches_base_addr,
@@ -2378,6 +2389,16 @@ class MooncakeConnectorWorker:
         except Exception as e:
             self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
             return
+
+    def _get_pull_block_ids(self, pull_meta: PullReqMeta) -> list[list[int]]:
+        # Peers still exchange completion with their paired producer. Keep
+        # the scheduler's block IDs for local completion and error reporting.
+        if not self._shared_receive_groups:
+            return pull_meta.local_block_ids
+        return [
+            [] if group_id in self._shared_receive_groups else block_ids
+            for group_id, block_ids in enumerate(pull_meta.local_block_ids)
+        ]
 
     def _handle_failed_recv(
         self,
