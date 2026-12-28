@@ -1467,3 +1467,65 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
                 rope_cache[block, position % 4, 0],
                 position_row(request, position).to("cuda"),
             )
+
+
+@pytest.mark.parametrize("use_backend", [False, True])
+def test_qsa_indexer_dispatches_pool_and_selection_together(use_backend):
+    # One complete two-token group. The backend must see the freshly stored key.
+    raw = SimpleNamespace(
+        num_actual_tokens=2,
+        token_to_req=torch.zeros(2, dtype=torch.int32),
+        logical_positions=torch.arange(2),
+        query_start_loc=torch.tensor([0, 2]),
+        block_table=torch.tensor([[0]]),
+        slot_mapping=torch.arange(2),
+    )
+    compressed = SimpleNamespace(
+        compress_ratio=2,
+        slot_mapping=torch.tensor([-1, 0]),
+        token_to_req=raw.token_to_req,
+        logical_positions=raw.logical_positions,
+        block_table=raw.block_table,
+        visible_blocks=torch.tensor([0, 1]),
+    )
+    cache = torch.zeros(1, 2, 1, 1, dtype=torch.bfloat16)
+    indexer = SimpleNamespace(
+        _metadata=lambda **kwargs: (raw, compressed),
+        index_n_heads=1,
+        index_kv_heads=1,
+        index_head_dim=1,
+        indexer_dtype=torch.bfloat16,
+        token_topk=2,
+        raw_key_cache=SimpleNamespace(key_cache=torch.zeros_like(cache)),
+        compressed_key_cache=SimpleNamespace(kv_cache=cache),
+        q_layernorm=None,
+        k_layernorm=None,
+        _apply_eager_norm_rope=lambda norm, positions, x: x,
+    )
+    calls = []
+
+    def pool(*args):
+        calls.append("pool")
+        return qsa_eager.compress_key_groups(*args)
+
+    def select(*args):
+        assert cache[0, 0].item() == 3
+        calls.append("select")
+        qsa_eager.select_tokens(*args)
+
+    attn = SimpleNamespace(
+        impl=SimpleNamespace(use_eager_qsa=True),
+        sparse_backend=SimpleNamespace(compress_key_groups=pool, select_tokens=select)
+        if use_backend
+        else None,
+    )
+    out = torch.empty(2, 4, dtype=torch.int32)
+    indexer_qsa.QSAIndexer.forward(
+        indexer,
+        torch.tensor([[1, 2], [1, 4]], dtype=torch.bfloat16),
+        raw.logical_positions,
+        out,
+        attn=attn,
+    )
+    assert calls == (["pool", "select"] if use_backend else [])
+    assert out.tolist() == [[0, -1, -1, 1], [0, 1, -1, 2]]

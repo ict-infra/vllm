@@ -14,7 +14,6 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
-from vllm.platforms import current_platform
 
 from ..common import qsa_eager
 from ..common.qsa_cache import (
@@ -164,18 +163,6 @@ class QSAIndexer(nn.Module):
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
         self.indexer_dtype = indexer_dtype
-        self.native_qsa = (
-            current_platform.device_name == "mcpu"
-            and indexer_dtype == torch.bfloat16
-            and self.index_head_dim == 128
-            and self.index_kv_heads == 1
-            and 0 < self.index_n_heads <= 16
-            and 0 < self.compress_ratio <= 32
-            and self.compress_ratio <= self.token_topk <= 2048
-            and hasattr(torch.ops.torch_xcpu, "qwen4_qsa_compress")
-            and hasattr(torch.ops.torch_xcpu, "qwen4_qsa_select")
-            and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
-        )
         self.raw_key_cache = QSAKeyStateCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -211,6 +198,8 @@ class QSAIndexer(nn.Module):
 
     def _metadata(
         self,
+        *,
+        check_positions: bool = True,
     ) -> tuple[QSAForwardMetadata, QSAForwardMetadata] | None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -239,8 +228,9 @@ class QSAIndexer(nn.Module):
         )
         if raw_split != compressed_split:
             raise RuntimeError("QSA side-cache metadata batch splits disagree")
+        # Comparing device tensors here would synchronize the host on every layer.
         if (
-            not self.native_qsa
+            check_positions
             and not raw.logical_positions.is_cuda
             and (not torch.equal(raw.logical_positions, compressed.logical_positions))
         ):
@@ -270,7 +260,12 @@ class QSAIndexer(nn.Module):
         its Q and gate from ``qkv``, returned as the second element (None
         otherwise). ``qkv`` and ``slot_mapping`` are only read in that mode.
         """
-        metadata = self._metadata()
+        backend = getattr(attn, "sparse_backend", None)
+        metadata = (
+            self._metadata()
+            if backend is None
+            else self._metadata(check_positions=False)
+        )
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
@@ -311,28 +306,10 @@ class QSAIndexer(nn.Module):
             raw_keys = raw_keys.reshape(-1, 1, self.index_head_dim)
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
             q = self._apply_eager_norm_rope(self.q_layernorm, positions, q)
-            if self.native_qsa:
-                pooled = torch.empty_like(
-                    raw_keys, memory_format=torch.contiguous_format
-                )
-                torch.ops.torch_xcpu.qwen4_qsa_compress(
-                    pooled,
-                    raw_keys,
-                    raw_key_cache,
-                    raw_metadata.block_table,
-                    raw_metadata.token_to_req,
-                    raw_metadata.logical_positions,
-                    raw_metadata.query_start_loc,
-                    compressed_metadata.slot_mapping,
-                    self.compress_ratio,
-                )
-                first_positions = (
-                    raw_metadata.logical_positions - self.compress_ratio + 1
-                ).clamp_min(0)
-            else:
-                pooled, first_positions = qsa_eager.compress_key_groups(
-                    raw_keys, raw_key_cache, raw_metadata, compressed_metadata
-                )
+            ops = qsa_eager if backend is None else backend
+            pooled, first_positions = ops.compress_key_groups(
+                raw_keys, raw_key_cache, raw_metadata, compressed_metadata
+            )
             compressed_keys = self._apply_eager_norm_rope(
                 self.k_layernorm, first_positions, pooled
             )
@@ -342,20 +319,7 @@ class QSAIndexer(nn.Module):
             qsa_eager.store_cache_rows(
                 raw_key_cache, raw_metadata.slot_mapping, raw_keys
             )
-            if self.native_qsa:
-                torch.ops.torch_xcpu.qwen4_qsa_select(
-                    out,
-                    q,
-                    compressed_key_cache,
-                    compressed_metadata.block_table,
-                    compressed_metadata.token_to_req,
-                    compressed_metadata.logical_positions,
-                    compressed_metadata.visible_blocks,
-                    self.compress_ratio,
-                    self.token_topk,
-                )
-                return out, None
-            qsa_eager.select_tokens(
+            ops.select_tokens(
                 q, compressed_key_cache, compressed_metadata, self.token_topk, out
             )
             return out, None
