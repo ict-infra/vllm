@@ -260,10 +260,10 @@ class QSAIndexer(nn.Module):
         its Q and gate from ``qkv``, returned as the second element (None
         otherwise). ``qkv`` and ``slot_mapping`` are only read in that mode.
         """
-        backend = getattr(attn, "sparse_backend", None)
+        indexer_ops = getattr(attn, "indexer_ops", None)
         metadata = (
             self._metadata()
-            if backend is None
+            if indexer_ops is None
             else self._metadata(check_positions=False)
         )
         if metadata is None:
@@ -306,7 +306,7 @@ class QSAIndexer(nn.Module):
             raw_keys = raw_keys.reshape(-1, 1, self.index_head_dim)
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
             q = self._apply_eager_norm_rope(self.q_layernorm, positions, q)
-            ops = qsa_eager if backend is None else backend
+            ops = qsa_eager if indexer_ops is None else indexer_ops
             pooled, first_positions = ops.compress_key_groups(
                 raw_keys, raw_key_cache, raw_metadata, compressed_metadata
             )

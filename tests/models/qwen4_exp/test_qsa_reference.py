@@ -1469,9 +1469,9 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
             )
 
 
-@pytest.mark.parametrize("use_backend", [False, True])
-def test_qsa_indexer_dispatches_pool_and_selection_together(use_backend):
-    # One complete two-token group. The backend must see the freshly stored key.
+@pytest.mark.parametrize("use_override", [False, True])
+def test_qsa_indexer_dispatches_pool_and_selection_together(use_override):
+    # One complete two-token group. The override must see the freshly stored key.
     raw = SimpleNamespace(
         num_actual_tokens=2,
         token_to_req=torch.zeros(2, dtype=torch.int32),
@@ -1515,8 +1515,8 @@ def test_qsa_indexer_dispatches_pool_and_selection_together(use_backend):
 
     attn = SimpleNamespace(
         impl=SimpleNamespace(use_eager_qsa=True),
-        sparse_backend=SimpleNamespace(compress_key_groups=pool, select_tokens=select)
-        if use_backend
+        indexer_ops=SimpleNamespace(compress_key_groups=pool, select_tokens=select)
+        if use_override
         else None,
     )
     out = torch.empty(2, 4, dtype=torch.int32)
@@ -1527,5 +1527,5 @@ def test_qsa_indexer_dispatches_pool_and_selection_together(use_backend):
         out,
         attn=attn,
     )
-    assert calls == (["pool", "select"] if use_backend else [])
+    assert calls == (["pool", "select"] if use_override else [])
     assert out.tolist() == [[0, -1, -1, 1], [0, 1, -1, 2]]
