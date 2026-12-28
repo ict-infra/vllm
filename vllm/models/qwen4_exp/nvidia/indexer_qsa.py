@@ -198,6 +198,8 @@ class QSAIndexer(nn.Module):
 
     def _metadata(
         self,
+        *,
+        check_positions: bool = True,
     ) -> tuple[QSAForwardMetadata, QSAForwardMetadata] | None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -226,8 +228,11 @@ class QSAIndexer(nn.Module):
         )
         if raw_split != compressed_split:
             raise RuntimeError("QSA side-cache metadata batch splits disagree")
-        if not raw.logical_positions.is_cuda and (
-            not torch.equal(raw.logical_positions, compressed.logical_positions)
+        # Comparing device tensors here would synchronize the host on every layer.
+        if (
+            check_positions
+            and not raw.logical_positions.is_cuda
+            and (not torch.equal(raw.logical_positions, compressed.logical_positions))
         ):
             raise RuntimeError("QSA side-cache metadata positions disagree")
         return raw, compressed
@@ -255,7 +260,12 @@ class QSAIndexer(nn.Module):
         its Q and gate from ``qkv``, returned as the second element (None
         otherwise). ``qkv`` and ``slot_mapping`` are only read in that mode.
         """
-        metadata = self._metadata()
+        indexer_ops = getattr(attn, "indexer_ops", None)
+        metadata = (
+            self._metadata()
+            if indexer_ops is None
+            else self._metadata(check_positions=False)
+        )
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
@@ -296,7 +306,8 @@ class QSAIndexer(nn.Module):
             raw_keys = raw_keys.reshape(-1, 1, self.index_head_dim)
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
             q = self._apply_eager_norm_rope(self.q_layernorm, positions, q)
-            pooled, first_positions = qsa_eager.compress_key_groups(
+            ops = qsa_eager if indexer_ops is None else indexer_ops
+            pooled, first_positions = ops.compress_key_groups(
                 raw_keys, raw_key_cache, raw_metadata, compressed_metadata
             )
             compressed_keys = self._apply_eager_norm_rope(
@@ -308,7 +319,7 @@ class QSAIndexer(nn.Module):
             qsa_eager.store_cache_rows(
                 raw_key_cache, raw_metadata.slot_mapping, raw_keys
             )
-            qsa_eager.select_tokens(
+            ops.select_tokens(
                 q, compressed_key_cache, compressed_metadata, self.token_topk, out
             )
             return out, None

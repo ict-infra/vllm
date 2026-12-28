@@ -16,6 +16,7 @@ from vllm.config import VllmConfig
 from vllm.config.cache import CacheConfig, CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -360,7 +361,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         return output
 
 
-class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@PluggableLayer.register("qwen4_exp_qsa_attention")
+class Qwen4ExpQSAAttention(Qwen3NextAttention, PluggableLayer, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
     supports_dcp = False
@@ -492,7 +494,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             or self.kv_cache_dtype not in ("auto", "bfloat16")
         ):
             raise NotImplementedError(
-                "CPU/MCPU QSA requires text-only eager inference with BF16 KV "
+                "CPU/MCPU QSA requires text-only inference with BF16 KV "
                 "and no speculative decoding"
             )
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
@@ -541,21 +543,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_mcpu_compiled_qsa = (
             current_platform.device_name == "mcpu" and not model_config.enforce_eager
         )
-        if self.impl.use_eager_qsa and not model_config.enforce_eager:
-            parallel = vllm_config.parallel_config
-            if not (
-                self.use_mcpu_compiled_qsa
-                and self.skip_qsa_indexer
-                and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
-                and parallel.data_parallel_size == 1
-                and parallel.tensor_parallel_size == 1
-                and parallel.pipeline_parallel_size == 1
-            ):
-                raise NotImplementedError(
-                    "Qwen4 QSA compile requires single-rank MCPU, BF16 paged "
-                    "GQA and cache-store operators, and a model length within "
-                    "the QSA selection budget"
-                )
+        self._configure_qsa(vllm_config)
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels.
@@ -592,6 +580,23 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+
+    def _configure_qsa(self, vllm_config: VllmConfig) -> None:
+        if self.impl.use_eager_qsa and not vllm_config.model_config.enforce_eager:
+            parallel = vllm_config.parallel_config
+            if not (
+                self.use_mcpu_compiled_qsa
+                and self.skip_qsa_indexer
+                and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
+                and parallel.data_parallel_size == 1
+                and parallel.tensor_parallel_size == 1
+                and parallel.pipeline_parallel_size == 1
+            ):
+                raise NotImplementedError(
+                    "Qwen4 QSA compile requires single-rank MCPU, BF16 paged "
+                    "GQA and cache-store operators, and a model length within "
+                    "the QSA selection budget"
+                )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = None
@@ -647,6 +652,33 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        self._execute_qsa(
+            projected_qk,
+            positions,
+            query,
+            key,
+            value,
+            output,
+            output_gate,
+            qkv,
+            main_metadata,
+            side_metadata,
+        )
+
+    def _execute_qsa(
+        self,
+        projected_qk: torch.Tensor,
+        positions: torch.Tensor,
+        query: torch.Tensor | None,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor,
+        output_gate: torch.Tensor | None,
+        qkv: torch.Tensor,
+        main_metadata: FlashAttentionMetadata,
+        side_metadata: QSAForwardMetadata,
+    ) -> None:
+        num_tokens = main_metadata.num_actual_tokens
         if self.use_mcpu_compiled_qsa:
             assert query is not None and key is not None and value is not None
             assert output_gate is not None
