@@ -37,6 +37,7 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.torch_utils import (
+    direct_register_custom_op,
     kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.attention.backend import (
@@ -492,7 +493,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             or self.kv_cache_dtype not in ("auto", "bfloat16")
         ):
             raise NotImplementedError(
-                "CPU/MCPU QSA requires text-only eager inference with BF16 KV "
+                "CPU/MCPU QSA requires text-only inference with BF16 KV "
                 "and no speculative decoding"
             )
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
@@ -538,6 +539,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # Long-context engines need the compressed state even during early
         # steps whose queries can still attend every visible token.
         self.skip_qsa_indexer = model_config.max_model_len <= self.xthd_qsa_budget
+        self.native_sparse_qsa = (
+            self.indexer.native_qsa
+            and self.head_dim == 256
+            and hasattr(torch.ops.torch_xcpu, "qwen4_qsa_sparse")
+        )
         self.use_mcpu_compiled_qsa = (
             current_platform.device_name == "mcpu" and not model_config.enforce_eager
         )
@@ -545,7 +551,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             parallel = vllm_config.parallel_config
             if not (
                 self.use_mcpu_compiled_qsa
-                and self.skip_qsa_indexer
+                and (self.skip_qsa_indexer or self.native_sparse_qsa)
                 and hasattr(torch.ops.torch_xcpu, "qwen4_store_cache_rows")
                 and parallel.data_parallel_size == 1
                 and parallel.tensor_parallel_size == 1
@@ -553,8 +559,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             ):
                 raise NotImplementedError(
                     "Qwen4 QSA compile requires single-rank MCPU, BF16 paged "
-                    "GQA and cache-store operators, and a model length within "
-                    "the QSA selection budget"
+                    "attention, cache-store and, for long contexts, native QSA"
                 )
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
@@ -647,37 +652,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        # Compiled batches have no graph padding. Keep the graph independent
+        # of the host's per-step sequence length and token count.
         if self.use_mcpu_compiled_qsa:
-            assert query is not None and key is not None and value is not None
-            assert output_gate is not None
-            key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
-                self.head_dim, dim=-1
-            )
-            # In this mode there is no graph padding. Per-row positions
-            # preserve the causal limit, and the fixed bound only selects
-            # the supported paged GQA kernel.
-            torch.ops.torch_xcpu.qwen4_store_cache_rows(
-                key_cache, main_metadata.slot_mapping, key
-            )
-            torch.ops.torch_xcpu.qwen4_store_cache_rows(
-                value_cache, main_metadata.slot_mapping, value
-            )
-            torch.ops.torch_xcpu.qwen4_paged_gqa(
-                output,
-                query,
-                key_cache,
-                value_cache,
-                output_gate,
-                main_metadata.block_table,
-                side_metadata.token_to_req,
-                side_metadata.logical_positions,
-                self.impl.scale,
-                self.xthd_qsa_budget,
-            )
+            num_tokens = output.shape[0]
+        elif num_tokens == 0:
+            output.zero_()
             return
-
+        selected = None
         main_outputs = None
-        if not self.skip_qsa_indexer:
+        if self.use_mcpu_compiled_qsa and not self.skip_qsa_indexer:
+            # Mutating a slice of the fixed-capacity buffer specializes the
+            # compiled graph to its warmup size during functionalization.
+            selected = self.topk_indices_buffer.new_empty(
+                (num_tokens, self.indexer.packed_output_width)
+            )
+            torch.ops.vllm.qwen4_mcpu_indexer(
+                projected_qk, positions, selected, self.layer_name
+            )
+        elif not self.skip_qsa_indexer:
             selected, main_outputs = self.indexer(
                 projected_qk,
                 positions,
@@ -701,22 +694,41 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             query, output_gate = main_outputs
         assert query is not None and output_gate is not None
-        if 0 < main_metadata.max_seq_len <= self.xthd_qsa_budget:
+        dense = (
+            self.skip_qsa_indexer
+            if self.use_mcpu_compiled_qsa
+            else 0 < main_metadata.max_seq_len <= self.xthd_qsa_budget
+        )
+        if dense or self.native_sparse_qsa:
             key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
                 self.head_dim, dim=-1
             )
-            torch.ops.torch_xcpu.qwen4_paged_gqa(
-                output[:num_tokens],
-                query[:num_tokens],
-                key_cache,
-                value_cache,
-                output_gate[:num_tokens],
-                main_metadata.block_table,
-                side_metadata.token_to_req[:num_tokens],
-                side_metadata.logical_positions[:num_tokens],
-                impl.scale,
-                main_metadata.max_seq_len,
-            )
+            if dense:
+                torch.ops.torch_xcpu.qwen4_paged_gqa(
+                    output[:num_tokens],
+                    query[:num_tokens],
+                    key_cache,
+                    value_cache,
+                    output_gate[:num_tokens],
+                    main_metadata.block_table,
+                    side_metadata.token_to_req[:num_tokens],
+                    side_metadata.logical_positions[:num_tokens],
+                    impl.scale,
+                    self.xthd_qsa_budget,
+                )
+            else:
+                assert selected is not None
+                torch.ops.torch_xcpu.qwen4_qsa_sparse(
+                    output[:num_tokens],
+                    query[:num_tokens],
+                    key_cache,
+                    value_cache,
+                    output_gate[:num_tokens],
+                    main_metadata.block_table,
+                    side_metadata.token_to_req[:num_tokens],
+                    selected,
+                    impl.scale,
+                )
             if num_tokens < output.shape[0]:
                 output[num_tokens:].zero_()
             return
@@ -769,6 +781,37 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)
         return output
+
+
+def _mcpu_indexer(
+    projected_qk: torch.Tensor,
+    positions: torch.Tensor,
+    selection: torch.Tensor,
+    layer_name: str,
+) -> None:
+    # The two mutable side caches are disjoint views of a shared KV arena.
+    # AOTAutograd cannot functionalize them as separate graph inputs. Resolve
+    # both from the active layer so the native launches stay in stream order.
+    layer = get_forward_context().no_compile_layers[layer_name]
+    layer.indexer(projected_qk, positions, selection, attn=layer)
+
+
+def _mcpu_indexer_fake(
+    projected_qk: torch.Tensor,
+    positions: torch.Tensor,
+    selection: torch.Tensor,
+    layer_name: str,
+) -> None:
+    pass
+
+
+direct_register_custom_op(
+    op_name="qwen4_mcpu_indexer",
+    op_func=_mcpu_indexer,
+    mutates_args=["selection"],
+    fake_impl=_mcpu_indexer_fake,
+    dispatch_key="PrivateUse1",
+)
 
 
 __all__ = [
